@@ -39539,9 +39539,9 @@
     "id": 4963,
     "malID": 61967,
     "url": "https://toshy.github.io/animethemes-moe-tracker/4963.json",
-    "sha256": "e4f35c5c507bcafa38089aae289de9ff0275541f857bf814dcebcbac7fd14470",
+    "sha256": "d2a583a60a4dc95dcf085a2e63cbd4321451a4abb62a088f0c2688c0feeaf47c",
     "createdAt": "2026-09-27T02:28:24Z",
-    "updatedAt": "2026-11-01T21:25:11Z"
+    "updatedAt": "2026-12-06T05:00:26Z"
   },
   {
     "id": 4964,
@@ -40222,5 +40222,37 @@
     "sha256": "12b49fd50707091bdc711a65df2114a5da4cf7ba059803970278b5ec35cab2bc",
     "createdAt": "2026-11-28T05:40:22Z",
     "updatedAt": "2026-11-28T05:40:22Z"
+  },
+  {
+    "id": 5049,
+    "malID": null,
+    "url": "https://toshy.github.io/animethemes-moe-tracker/5049.json",
+    "sha256": "b3e0be0a7114ad3c40fc98b0a4a4230d9eefaff0356214838cef67712a14c5e6",
+    "createdAt": "2026-12-06T05:00:26Z",
+    "updatedAt": "2026-12-06T05:00:26Z"
+  },
+  {
+    "id": 5050,
+    "malID": null,
+    "url": "https://toshy.github.io/animethemes-moe-tracker/5050.json",
+    "sha256": "6f4ccaa6a830b485b1a839a1acb9b67cbe59c63c77845973b4da253a5f9a1206",
+    "createdAt": "2026-12-06T05:00:26Z",
+    "updatedAt": "2026-12-06T05:00:26Z"
+  },
+  {
+    "id": 5051,
+    "malID": null,
+    "url": "https://toshy.github.io/animethemes-moe-tracker/5051.json",
+    "sha256": "10adf66fe3dc36dda39b0aedfa1cf733ff0fa0a60b40e3a2b5d691acb4bf3d3d",
+    "createdAt": "2026-12-06T05:00:26Z",
+    "updatedAt": "2026-12-06T05:00:26Z"
+  },
+  {
+    "id": 5052,
+    "malID": null,
+    "url": "https://toshy.github.io/animethemes-moe-tracker/5052.json",
+    "sha256": "cf248f9460ce5736fc3943a2493cebf7fe2b83bd0346acddf850c65042b0c421",
+    "createdAt": "2026-12-06T05:00:26Z",
+    "updatedAt": "2026-12-06T05:00:26Z"
   }
 ]
