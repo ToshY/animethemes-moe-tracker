@@ -3,40 +3,38 @@ version: '3'
 env:
   GITHUB_PAGES_URL: toshy.github.io/animethemes-moe-tracker
   ANIMETHEMES_ENDPOINT: https://graphql.animethemes.moe/
-  ANIMETHEMES_DOWNLOAD_WORKERS: '4'
   ANIMETHEMES_PAGE_SIZE: '100'
+  ANIMETHEMES_REQUEST_DELAY_SECONDS: '1'
   ANIMETHEMES_HEALTHCHECK_TIMEOUT_SECONDS: '10'
 
 vars:
-  # Single source of truth for the per-anime payload, shared by
-  # animethemes:download:page and animethemes:download (`__SORT__` is replaced
-  # per run). Field order defines the key order of data/<id>.json, and every
-  # nested list that can hold several items in arbitrary order is sorted
-  # explicitly (song performances: RELEVANCE, then ID) so files stay
-  # byte-deterministic.
+  # Single source of truth for the per-anime payload, used by
+  # animethemes:download:page (`__SORT__` is replaced per run). Fields are
+  # aliased to the names published in data/<id>.json; ANIME_NORMALIZE below
+  # turns the response into the published shape. Change the two together.
   ANIME_QUERY: |
-    query GetAnime($page: Int!, $first: Int!) {
-      animePagination(first: $first, page: $page, sort: __SORT__) {
-        paginatorInfo { currentPage lastPage hasMorePages total }
-        data {
-          id title { romaji english native } slug synopsis format season year createdAt updatedAt
-          resources { nodes { site externalId } }
-          images(first: 100) { nodes { id facet path } }
-          studios(first: 100) { nodes { id name slug } }
-          series(first: 100) { nodes { id name slug } }
-          animethemes(first: 1000) {
+    query GetAnime($first: Int!, $after: String) {
+      animeConnection(pagination: {first: $first, after: $after}, sort: [__SORT__]) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id title { romaji english native } slug synopsis format season year
+          resources: resourcesV2 { id site externalId }
+          images: imagesV2 { id facet path }
+          studios { nodes { id name slug } }
+          series { nodes { id title { romaji } slug } }
+          animethemes: themes {
             id slug type sequence
             song {
               id title { romaji native }
-              performances(first: 100, sort: [RELEVANCE, ID]) {
-                alias as memberAlias memberAs relevance
+              performances: staff {
+                id role alias as memberAlias memberAs relevance
                 artist { id slug name { main native } }
                 member { id slug name { main native } }
               }
             }
-            animethemeentries(first: 1000) {
+            animethemeentries: entries {
               id version episodes nsfw spoiler
-              videos(first: 1000) {
+              videos {
                 nodes {
                   id basename filename link mimetype size resolution
                   nc subbed lyrics overlap source tags
@@ -47,6 +45,50 @@ vars:
           }
         }
       }
+    }
+
+  # jq filter: one upstream `Anime` node -> the published data/<id>.json.
+  # The published shape is this repo's own contract, so upstream renames are
+  # absorbed here. Every object is rebuilt explicitly because this defines the
+  # key order of the files, and lists upstream returns in arbitrary order are
+  # sorted (resources by id, performances by relevance then id) so files stay
+  # byte-deterministic. `staff` also holds composers, lyricists etc.; only
+  # the performing roles "Performance" and "Featuring" go in `performances`.
+  ANIME_NORMALIZE: |
+    def artist:
+      if . == null then null
+      else {id, slug, name: (.name | {main, native})} end;
+    {
+      id, title: (.title | {romaji, english, native}), slug, synopsis, format, season, year,
+      resources: {nodes: (.resources | sort_by(.id) | map({site, externalId}))},
+      images: {nodes: (.images | map({id, facet, path}))},
+      studios: {nodes: (.studios.nodes | map({id, name, slug}))},
+      series: {nodes: (.series.nodes | map({id, name: .title.romaji, slug}))},
+      animethemes: (.animethemes | map({
+        id, slug, type, sequence,
+        song: (.song | if . == null then null else {
+          id, title: (.title | {romaji, native}),
+          performances: (
+            .performances
+            | map(select(.role | IN("Performance", "Featuring")))
+            | sort_by(.relevance, .id)
+            | map({
+                alias, as, memberAlias, memberAs, relevance,
+                artist: (.artist | artist),
+                member: (.member | artist)
+              })
+          )
+        } end),
+        animethemeentries: (.animethemeentries | map({
+          id, version, episodes, nsfw, spoiler,
+          videos: {nodes: (.videos.nodes | map({
+            id, basename, filename, link, mimetype, size, resolution,
+            nc, subbed, lyrics, overlap, source, tags,
+            audio: (.audio | if . == null then null
+                    else {id, basename, filename, link, mimetype, size} end)
+          }))}
+        }))
+      }))
     }
 
 tasks:
@@ -66,7 +108,7 @@ tasks:
     summary: |
       Requires: curl, jq, awk, sha256sum
       Downloads the first `ANIMETHEMES_INCREMENTAL_PAGES` pages of the
-      animePagination query sorted by UPDATED_AT_DESC (default: 1 page = the
+      animeConnection query sorted by UPDATED_AT_DESC (default: 1 page = the
       100 most recently updated anime), then merges the result into the
       existing data/manifest.json. Anime not seen in this run are preserved.
 
@@ -88,20 +130,12 @@ tasks:
         fi
 
         # This is the "what changed recently?" path: pull the most recently
-        # UPDATED anime first. Exported so the nested `download:page` calls
-        # below inherit it (override by setting ANIMETHEMES_SORT yourself).
+        # UPDATED anime first. Exported so the nested `download` call
+        # below inherits it (override by setting ANIMETHEMES_SORT yourself).
         export ANIMETHEMES_SORT="${ANIMETHEMES_SORT:-UPDATED_AT_DESC}"
 
-        cache_dir=".cache/pages"
-        rm -rf "$cache_dir"
-        mkdir -p "$cache_dir"
-
         echo "Incremental fetch: first ${pages} page(s) sorted ${ANIMETHEMES_SORT}."
-        i=1
-        while [ "$i" -le "$pages" ]; do
-          task animethemes:download:page PAGE="$i"
-          i=$((i + 1))
-        done
+        task animethemes:download PAGES="$pages"
       - task: animethemes:manifest
 
   animethemes:healthcheck:
@@ -147,79 +181,155 @@ tasks:
 
         echo "Healthcheck OK."
 
-  animethemes:probe:
-    desc: Probe the animethemes.moe GraphQL endpoint for pagination info (page 1)
+  animethemes:sweep:
+    desc: Walk every upstream page with an id-only query
     summary: |
       Requires: curl, jq
-      Prints a JSON object: {"lastPage": N, "total": M, "pages": [1,2,...,N]}
-      Useful for driving CI matrix fan-out.
+      The API only offers cursor pagination (no page numbers, last page or
+      total), so the page list is built by following `endCursor` from page to
+      page. Requests are sequential and spaced by
+      ANIMETHEMES_REQUEST_DELAY_SECONDS (default: 1) to stay under the API's
+      rate limit. Writes .cache/sweep.json:
+
+        {"lastPage": N, "total": M,
+         "pages": [{"page": 1, "after": ""}, {"page": 2, "after": "<cursor>"}, ...],
+         "ids": [every upstream anime id]}
+
+      Exits non-zero, without writing the file, if any page fails.
     silent: true
     cmds:
       - |
         set -euo pipefail
 
         page_size="${ANIMETHEMES_PAGE_SIZE:-100}"
-
-        query=$(cat <<'GQL'
-        query Probe($page: Int!, $first: Int!) {
-          animePagination(first: $first, page: $page, sort: CREATED_AT) {
-            paginatorInfo {
-              currentPage
-              lastPage
-              total
-            }
-          }
-        }
-        GQL
-        )
-
-        payload=$(
-          jq -nc \
-            --arg query "$query" \
-            --argjson page 1 \
-            --argjson first "$page_size" \
-            '{query:$query,variables:{page:$page,first:$first},operationName:"Probe"}'
-        )
-
-        response_file="$(mktemp)"
-        trap 'rm -f "$response_file"' EXIT
-
-        curl --fail \
-          --max-time 30 \
-          --connect-timeout 10 \
-          --http1.1 \
-          -sS \
-          -X POST "${ANIMETHEMES_ENDPOINT}" \
-          -H 'Content-Type: application/json' \
-          -H 'Accept: application/json' \
-          -H "Origin: ${ANIMETHEMES_ENDPOINT%/}" \
-          -H "Referer: ${ANIMETHEMES_ENDPOINT}" \
-          --data "$payload" \
-          -o "$response_file"
-
-        last_page=$(jq -r '.data.animePagination.paginatorInfo.lastPage // "null"' "$response_file" 2>/dev/null || echo null)
-        if [ "$last_page" = "null" ] || [ -z "$last_page" ]; then
-          echo "Probe failed:" >&2
-          cat "$response_file" >&2
+        delay="${ANIMETHEMES_REQUEST_DELAY_SECONDS:-1}"
+        if ! [[ "$delay" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+          echo "Invalid ANIMETHEMES_REQUEST_DELAY_SECONDS: '${delay}'." >&2
           exit 1
         fi
 
-        jq -c '
-          .data.animePagination.paginatorInfo as $p
-          | {lastPage: $p.lastPage, total: $p.total, pages: [range(1; $p.lastPage + 1)]}
-        ' "$response_file"
+        out_file=".cache/sweep.json"
+        mkdir -p .cache
+        rm -f "$out_file"
+
+        work_dir="$(mktemp -d)"
+        trap 'rm -rf "$work_dir"' EXIT
+        response="$work_dir/response.json"
+        pages_file="$work_dir/pages.jsonl"
+
+        # CREATED_AT: must match the sort the pages are later downloaded with,
+        # because a cursor is only valid for the sort that produced it.
+        query='query Ids($first: Int!, $after: String) { animeConnection(pagination: {first: $first, after: $after}, sort: [CREATED_AT]) { pageInfo { hasNextPage endCursor } nodes { id } } }'
+
+        page=1
+        after=""
+        has_next=true
+        while [ "$has_next" = "true" ]; do
+          payload=$(
+            jq -nc --arg query "$query" --arg after "$after" --argjson first "$page_size" \
+              '{query:$query,variables:{first:$first,after:(if $after == "" then null else $after end)},operationName:"Ids"}'
+          )
+
+          attempt=1
+          max_attempts=4
+          success=0
+          while [ "$attempt" -le "$max_attempts" ]; do
+            if curl --fail --max-time 30 --connect-timeout 10 --http1.1 -sS \
+                -X POST "${ANIMETHEMES_ENDPOINT}" \
+                -H 'Content-Type: application/json' \
+                -H 'Accept: application/json' \
+                -H "Origin: ${ANIMETHEMES_ENDPOINT%/}" \
+                -H "Referer: ${ANIMETHEMES_ENDPOINT}" \
+                --data "$payload" \
+                -o "$response"; then
+              error_count=$(jq -r '(.errors // []) | length' "$response" 2>/dev/null || echo invalid)
+            else
+              error_count=curl
+            fi
+            if [ "$error_count" = "0" ]; then
+              success=1
+              break
+            fi
+            if [ "$error_count" = "curl" ]; then
+              echo "Sweep page ${page}: curl failed (attempt ${attempt}/${max_attempts})." >&2
+            else
+              echo "Sweep page ${page}: GraphQL returned ${error_count} error(s) (attempt ${attempt}/${max_attempts}): $(jq -c '[.errors[0].message, .errors[0].path]' "$response" 2>/dev/null | head -c 300)" >&2
+            fi
+            attempt=$((attempt + 1))
+            sleep $((attempt * 2))
+          done
+
+          if [ "$success" -ne 1 ]; then
+            echo "Sweep page ${page}: giving up after ${max_attempts} attempts." >&2
+            exit 1
+          fi
+
+          if [ "$(jq -r '.data.animeConnection.nodes | type' "$response")" != "array" ]; then
+            echo "Sweep page ${page}: response contained no nodes array." >&2
+            head -c 500 "$response" >&2
+            echo >&2
+            exit 1
+          fi
+
+          jq -c --argjson page "$page" --arg after "$after" \
+            '{page: $page, after: $after, ids: [.data.animeConnection.nodes[].id]}' "$response" >> "$pages_file"
+
+          has_next=$(jq -r '.data.animeConnection.pageInfo.hasNextPage' "$response")
+          next=$(jq -r '.data.animeConnection.pageInfo.endCursor // ""' "$response")
+          if [ "$has_next" = "true" ]; then
+            # A cursor that doesn't advance would loop forever.
+            if [ -z "$next" ] || [ "$next" = "$after" ]; then
+              echo "Sweep page ${page}: hasNextPage is true but the cursor did not advance." >&2
+              exit 1
+            fi
+            after="$next"
+            page=$((page + 1))
+            sleep "$delay"
+          fi
+        done
+
+        jq -s -c '
+          (map(.ids[]) | unique) as $ids
+          | {lastPage: length, total: ($ids | length), pages: map({page, after}), ids: $ids}
+        ' "$pages_file" > "$work_dir/sweep.json"
+        mv "$work_dir/sweep.json" "$out_file"
+
+  animethemes:probe:
+    desc: Print the page list (number + cursor) of the full dataset
+    summary: |
+      Requires: curl, jq
+      Runs animethemes:sweep and prints its page list as one JSON object:
+
+        {"lastPage": N, "total": M, "pages": [{"page": 1, "after": ""}, ...]}
+
+      Drives the CI matrix fan-out: each entry is the PAGE/AFTER pair for one
+      animethemes:download:page job.
+    silent: true
+    cmds:
+      - |
+        set -euo pipefail
+        task animethemes:sweep >&2
+        jq -c 'del(.ids)' .cache/sweep.json
 
   animethemes:download:page:
     desc: Download a single GraphQL page into the cache
     summary: |
       Requires: curl, jq
       Usage: task animethemes:download:page PAGE=1
+             task animethemes:download:page PAGE=2 AFTER=<cursor>
+      AFTER is the `endCursor` of the preceding page (empty = first page) and
+      decides what is fetched; PAGE only names the output file.
       Sort: reads $ANIMETHEMES_SORT (default CREATED_AT). The incremental cron
       sets UPDATED_AT_DESC so the most recently updated anime are fetched first.
+      A cursor is only valid for the sort that produced it.
       Writes .cache/pages/<page>.json
     requires:
       vars:
         - PAGE
+    env:
+      # Passed through the environment, not templated into the script: the
+      # cursor is an upstream value.
+      ANIMETHEMES_AFTER: '{{.AFTER}}'
     silent: true
     cmds:
       - |
@@ -230,8 +340,9 @@ tasks:
           echo "Invalid PAGE. Example: task animethemes:download:page PAGE=1"
           exit 1
         fi
+        after="${ANIMETHEMES_AFTER:-}"
 
-        # Sort column for animePagination. Defaults to CREATED_AT (stable page
+        # Sort column for animeConnection. Defaults to CREATED_AT (stable page
         # contents for full-refresh matrix reruns); the incremental cron sets
         # ANIMETHEMES_SORT=UPDATED_AT_DESC to pull the freshest-updated anime.
         sort_col="${ANIMETHEMES_SORT:-CREATED_AT}"
@@ -257,9 +368,9 @@ tasks:
         payload=$(
           jq -nc \
             --arg query "$query" \
-            --argjson page "$page" \
+            --arg after "$after" \
             --argjson first "$page_size" \
-            '{query:$query,variables:{page:$page,first:$first},operationName:"GetAnime"}'
+            '{query:$query,variables:{first:$first,after:(if $after == "" then null else $after end)},operationName:"GetAnime"}'
         )
 
         echo "Fetching page ${page}..."
@@ -309,163 +420,73 @@ tasks:
           exit 1
         fi
 
-        data_type=$(jq -r '(.data.animePagination.data | type) // "missing"' "$tmp_response" 2>/dev/null || echo invalid)
+        data_type=$(jq -r '(.data.animeConnection.nodes | type) // "missing"' "$tmp_response" 2>/dev/null || echo invalid)
         if [ "$data_type" != "array" ]; then
-          echo "Page ${page}: GraphQL response did not contain data.animePagination.data array (got: ${data_type}, $(wc -c < "$tmp_response") bytes)." >&2
+          echo "Page ${page}: GraphQL response did not contain data.animeConnection.nodes array (got: ${data_type}, $(wc -c < "$tmp_response") bytes)." >&2
           head -c 500 "$tmp_response" >&2
           echo >&2
           exit 1
         fi
 
         jq -c . "$tmp_response" > "$outfile"
-        count=$(jq '.data.animePagination.data | length' "$outfile")
-        last_page=$(jq '.data.animePagination.paginatorInfo.lastPage' "$outfile")
-        echo "Page ${page}/${last_page}: ${count} entries -> ${outfile}"
+        count=$(jq '.data.animeConnection.nodes | length' "$outfile")
+        echo "Page ${page}: ${count} entries -> ${outfile}"
 
   animethemes:download:
-    desc: Download all GraphQL pages in parallel
+    desc: Download GraphQL pages by following the cursor
     summary: |
-      Requires: curl, jq, xargs
-      Probes pagination, then downloads every page into .cache/pages/.
-      Worker count is controlled by ANIMETHEMES_DOWNLOAD_WORKERS (default: 4).
+      Requires: curl, jq
+      Usage: task animethemes:download            # all pages
+             task animethemes:download PAGES=5    # first 5 pages
+      Downloads pages into .cache/pages/. Each page yields the cursor for the
+      next one, so this is sequential; requests are spaced by
+      ANIMETHEMES_REQUEST_DELAY_SECONDS (default: 1) to stay under the API's
+      rate limit. CI fans out over the cursors from animethemes:probe instead.
     silent: true
     cmds:
       - |
         set -euo pipefail
 
+        max_pages="{{.PAGES}}"
+        if [ -n "$max_pages" ] && ! [[ "$max_pages" =~ ^[1-9][0-9]*$ ]]; then
+          echo "Invalid PAGES: '${max_pages}'. Example: task animethemes:download PAGES=5" >&2
+          exit 1
+        fi
+        delay="${ANIMETHEMES_REQUEST_DELAY_SECONDS:-1}"
+        if ! [[ "$delay" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+          echo "Invalid ANIMETHEMES_REQUEST_DELAY_SECONDS: '${delay}'." >&2
+          exit 1
+        fi
+
         cache_dir=".cache/pages"
         rm -rf "$cache_dir"
         mkdir -p "$cache_dir"
 
-        probe_json=$(task animethemes:probe)
-        last_page=$(echo "$probe_json" | jq -r '.lastPage')
-        total=$(echo "$probe_json" | jq -r '.total')
+        page=1
+        after=""
+        more=true
+        while [ "$more" = "true" ]; do
+          task animethemes:download:page PAGE="$page" AFTER="$after"
 
-        if ! [[ "$last_page" =~ ^[1-9][0-9]*$ ]]; then
-          echo "Probe returned no usable lastPage."
-          exit 1
-        fi
-
-        workers="${ANIMETHEMES_DOWNLOAD_WORKERS:-4}"
-        if ! [[ "$workers" =~ ^[1-9][0-9]*$ ]]; then
-          workers=4
-        fi
-        if [ "$workers" -gt "$last_page" ]; then
-          workers="$last_page"
-        fi
-
-        echo "Total anime: ${total}. Pages: ${last_page}. Workers: ${workers}."
-
-        # Sort column for animePagination (default CREATED_AT keeps page
-        # contents stable across reruns). Honors ANIMETHEMES_SORT for parity
-        # with the incremental and full-refresh paths.
-        sort_col="${ANIMETHEMES_SORT:-CREATED_AT}"
-        case "$sort_col" in
-          CREATED_AT|CREATED_AT_DESC|UPDATED_AT|UPDATED_AT_DESC) ;;
-          *)
-            echo "Invalid ANIMETHEMES_SORT: '${sort_col}' (allowed: CREATED_AT, CREATED_AT_DESC, UPDATED_AT, UPDATED_AT_DESC)." >&2
-            exit 1
-            ;;
-        esac
-
-        # Write the GraphQL query and a self-contained worker script to a
-        # temp dir to avoid Task per-invocation overhead inside xargs.
-        work_dir="$(mktemp -d)"
-        trap 'rm -rf "$work_dir"' EXIT
-
-        query_file="$work_dir/query.graphql"
-        cat > "$query_file" <<'GQL'
-        {{.ANIME_QUERY}}
-        GQL
-        sed -i "s/__SORT__/${sort_col}/" "$query_file"
-
-        worker="$work_dir/fetch_page.sh"
-        cat > "$worker" <<'WORKER'
-        #!/usr/bin/env bash
-        set -euo pipefail
-        page="$1"
-        endpoint="${ANIMETHEMES_ENDPOINT:?}"
-        page_size="${ANIMETHEMES_PAGE_SIZE:-100}"
-        cache_dir="${CACHE_DIR:?}"
-        query_file="${QUERY_FILE:?}"
-
-        outfile="$cache_dir/${page}.json"
-        tmp_response="$(mktemp)"
-        trap 'rm -f "$tmp_response"' EXIT
-
-        payload="$(jq -nc \
-          --rawfile query "$query_file" \
-          --argjson page "$page" \
-          --argjson first "$page_size" \
-          '{query:$query,variables:{page:$page,first:$first},operationName:"GetAnime"}')"
-
-        attempt=1
-        max_attempts=4
-        success=0
-        while [ "$attempt" -le "$max_attempts" ]; do
-          if curl --fail \
-              --max-time 90 \
-              --connect-timeout 10 \
-              --http1.1 \
-              -sS \
-              -X POST "$endpoint" \
-              -H 'Content-Type: application/json' \
-              -H 'Accept: application/json' \
-              -H "Origin: ${endpoint%/}" \
-              -H "Referer: $endpoint" \
-              --data "$payload" \
-              -o "$tmp_response"; then
-            # Same rule as animethemes:download:page: never keep a response
-            # with GraphQL errors (they null out whole parent objects).
-            error_count="$(jq -r '(.errors // []) | length' "$tmp_response" 2>/dev/null || echo invalid)"
-          else
-            error_count=curl
+          page_file="$cache_dir/${page}.json"
+          more=$(jq -r '.data.animeConnection.pageInfo.hasNextPage' "$page_file")
+          next=$(jq -r '.data.animeConnection.pageInfo.endCursor // ""' "$page_file")
+          if [ -n "$max_pages" ] && [ "$page" -ge "$max_pages" ]; then
+            more=false
           fi
-          if [ "$error_count" = "0" ]; then
-            success=1
-            break
+          if [ "$more" = "true" ]; then
+            # A cursor that doesn't advance would loop forever.
+            if [ -z "$next" ] || [ "$next" = "$after" ]; then
+              echo "Page ${page}: hasNextPage is true but the cursor did not advance." >&2
+              exit 1
+            fi
+            after="$next"
+            page=$((page + 1))
+            sleep "$delay"
           fi
-          if [ "$error_count" = "curl" ]; then
-            echo "Page ${page}: curl failed (attempt ${attempt}/${max_attempts})." >&2
-          else
-            echo "Page ${page}: GraphQL returned ${error_count} error(s) (attempt ${attempt}/${max_attempts})." >&2
-          fi
-          attempt=$((attempt + 1))
-          sleep $((attempt * 2))
         done
 
-        if [ "$success" -ne 1 ]; then
-          echo "Page ${page}: giving up after ${max_attempts} attempts." >&2
-          exit 1
-        fi
-
-        data_type="$(jq -r '(.data.animePagination.data | type) // "missing"' "$tmp_response" 2>/dev/null || echo invalid)"
-        if [ "$data_type" != "array" ]; then
-          echo "Page ${page}: GraphQL response did not contain data array (got: $data_type)." >&2
-          head -c 500 "$tmp_response" >&2
-          echo >&2
-          exit 1
-        fi
-
-        jq -c . "$tmp_response" > "$outfile"
-        count=$(jq '.data.animePagination.data | length' "$outfile")
-        echo "Page ${page}: ${count} entries"
-        WORKER
-        chmod +x "$worker"
-
-        export ANIMETHEMES_ENDPOINT
-        export ANIMETHEMES_PAGE_SIZE
-        export CACHE_DIR="$cache_dir"
-        export QUERY_FILE="$query_file"
-
-        seq 1 "$last_page" | xargs -P "$workers" -n 1 "$worker"
-
-        downloaded=$(ls "$cache_dir"/*.json 2>/dev/null | wc -l)
-        echo "Downloaded ${downloaded}/${last_page} pages."
-        if [ "$downloaded" -ne "$last_page" ]; then
-          echo "Some pages failed to download."
-          exit 1
-        fi
+        echo "Downloaded ${page} page(s)."
 
   animethemes:manifest:
     desc: Process downloaded GraphQL pages and build manifest
@@ -493,15 +514,18 @@ tasks:
         trap 'rm -rf "$work_dir"' EXIT
 
         # 1) Flatten all pages into one JSONL stream of unique anime
-        #    (deduped by id; CREATED_AT sort means the first occurrence
-        #    is already the freshest in the same fetch).
+        #    (deduped by id), then convert each to the published shape.
+        normalize_file="$work_dir/normalize.jq"
+        cat > "$normalize_file" <<'JQ'
+        {{.ANIME_NORMALIZE}}
+        JQ
         flat_jsonl="$work_dir/anime.jsonl"
         jq -s -c '
-          [ .[] | .data.animePagination.data[] ]
+          [ .[] | .data.animeConnection.nodes[] ]
           | group_by(.id)
           | map(.[0])
           | .[]
-        ' "$cache_dir"/*.json > "$flat_jsonl"
+        ' "$cache_dir"/*.json | jq -c -f "$normalize_file" > "$flat_jsonl"
         flat_count=$(wc -l < "$flat_jsonl")
         echo "Flattened ${flat_count} unique anime from pages."
 
@@ -618,9 +642,9 @@ tasks:
     desc: Report manifest entries that no longer exist upstream
     summary: |
       Requires: curl, jq
-      Enumerates every upstream anime id with a minimal `{ id }` query
-      (~1 KB per page, versus ~600 KB for a full data page) and diffs the
-      result against data/manifest.json. Writes .cache/reconcile.json:
+      Enumerates every upstream anime id with animethemes:sweep (~1 KB per
+      page, versus ~600 KB for a full data page) and diffs the result against
+      data/manifest.json. Writes .cache/reconcile.json:
 
         {"upstreamTotal": N, "manifestTotal": M,
          "orphaned": [ids in the manifest but no longer upstream],
@@ -640,125 +664,20 @@ tasks:
           exit 1
         fi
 
-        page_size="${ANIMETHEMES_PAGE_SIZE:-100}"
-        workers="${ANIMETHEMES_DOWNLOAD_WORKERS:-4}"
-        if ! [[ "$workers" =~ ^[1-9][0-9]*$ ]]; then
-          workers=4
-        fi
-
-        work_dir="$(mktemp -d)"
-        trap 'rm -rf "$work_dir"' EXIT
-        pages_dir="$work_dir/pages"
-        mkdir -p "$pages_dir"
-
-        # CREATED_AT: the id set is sort-independent, but a stable sort keeps
-        # page boundaries from shifting mid-sweep as anime are updated.
-        probe_payload=$(
-          jq -nc --argjson first "$page_size" '
-            {query:"query Probe($first: Int!) { animePagination(first: $first, page: 1, sort: CREATED_AT) { paginatorInfo { lastPage total } } }",
-             variables:{first:$first},
-             operationName:"Probe"}'
-        )
-
-        probe_file="$work_dir/probe.json"
-        curl --fail --max-time 30 --connect-timeout 10 --http1.1 -sS \
-          -X POST "${ANIMETHEMES_ENDPOINT}" \
-          -H 'Content-Type: application/json' \
-          -H 'Accept: application/json' \
-          -H "Origin: ${ANIMETHEMES_ENDPOINT%/}" \
-          -H "Referer: ${ANIMETHEMES_ENDPOINT}" \
-          --data "$probe_payload" \
-          -o "$probe_file"
-
-        last_page=$(jq -r '.data.animePagination.paginatorInfo.lastPage // "null"' "$probe_file")
-        upstream_total=$(jq -r '.data.animePagination.paginatorInfo.total // "null"' "$probe_file")
-        if ! [[ "$last_page" =~ ^[1-9][0-9]*$ ]]; then
-          echo "Reconcile: probe returned no usable lastPage:" >&2
-          cat "$probe_file" >&2
-          exit 1
-        fi
-        if [ "$workers" -gt "$last_page" ]; then
-          workers="$last_page"
-        fi
-
-        echo "Reconcile: sweeping ${last_page} page(s) of ids (upstream total: ${upstream_total})."
-
-        worker="$work_dir/fetch_ids.sh"
-        cat > "$worker" <<'WORKER'
-        #!/usr/bin/env bash
-        set -euo pipefail
-        page="$1"
-        endpoint="${ANIMETHEMES_ENDPOINT:?}"
-        page_size="${ANIMETHEMES_PAGE_SIZE:-100}"
-        pages_dir="${PAGES_DIR:?}"
-
-        payload="$(jq -nc --argjson page "$page" --argjson first "$page_size" '
-          {query:"query Ids($page: Int!, $first: Int!) { animePagination(first: $first, page: $page, sort: CREATED_AT) { data { id } } }",
-           variables:{page:$page,first:$first},
-           operationName:"Ids"}')"
-
-        tmp_response="$(mktemp)"
-        trap 'rm -f "$tmp_response"' EXIT
-
-        attempt=1
-        max_attempts=4
-        success=0
-        while [ "$attempt" -le "$max_attempts" ]; do
-          if curl --fail --max-time 30 --connect-timeout 10 --http1.1 -sS \
-              -X POST "$endpoint" \
-              -H 'Content-Type: application/json' \
-              -H 'Accept: application/json' \
-              -H "Origin: ${endpoint%/}" \
-              -H "Referer: $endpoint" \
-              --data "$payload" \
-              -o "$tmp_response"; then
-            success=1
-            break
-          fi
-          echo "Reconcile page ${page}: curl failed (attempt ${attempt}/${max_attempts})." >&2
-          attempt=$((attempt + 1))
-          sleep $((attempt * 2))
-        done
-
-        if [ "$success" -ne 1 ]; then
-          echo "Reconcile page ${page}: giving up after ${max_attempts} attempts." >&2
-          exit 1
-        fi
-
-        if [ "$(jq -r '(.data.animePagination.data | type) // "missing"' "$tmp_response")" != "array" ]; then
-          echo "Reconcile page ${page}: response contained no data array." >&2
-          head -c 500 "$tmp_response" >&2
-          echo >&2
-          exit 1
-        fi
-
-        jq -r '.data.animePagination.data[].id' "$tmp_response" > "$pages_dir/${page}.ids"
-        WORKER
-        chmod +x "$worker"
-
-        export ANIMETHEMES_ENDPOINT
-        export ANIMETHEMES_PAGE_SIZE
-        export PAGES_DIR="$pages_dir"
-
-        seq 1 "$last_page" | xargs -P "$workers" -n 1 "$worker"
-
-        swept=$(ls "$pages_dir"/*.ids 2>/dev/null | wc -l)
-        if [ "$swept" -ne "$last_page" ]; then
-          echo "Reconcile: only swept ${swept}/${last_page} pages; refusing to report a partial diff." >&2
-          exit 1
-        fi
-
-        ids_file="$work_dir/upstream.ids"
-        cat "$pages_dir"/*.ids | sort -n -u > "$ids_file"
+        # Fails (and stops here) if any page is missing from the sweep.
+        echo "Reconcile: sweeping upstream ids."
+        task animethemes:sweep
+        sweep=".cache/sweep.json"
+        upstream_total=$(jq '.total' "$sweep")
 
         mkdir -p .cache
         report=".cache/reconcile.json"
         jq -n \
-          --rawfile ids "$ids_file" \
+          --slurpfile sweep "$sweep" \
           --slurpfile man "$manifest_path" \
           --arg generated_at "$(date -u +%s)" \
           '
-            ($ids | split("\n") | map(select(length > 0) | tonumber)) as $upstream
+            ($sweep[0].ids) as $upstream
             | ($upstream | map({key:(.|tostring), value:true}) | from_entries) as $up_set
             | ($man[0]) as $entries
             | ($entries | map({key:(.id|tostring), value:true}) | from_entries) as $man_set
