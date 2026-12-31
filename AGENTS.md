@@ -5,7 +5,7 @@
 A scheduled tracker for anime OP/ED/IN themes, sourced from the
 **animethemes.moe GraphQL API** (`https://graphql.animethemes.moe/`).
 
-It downloads the full `animePagination` dataset (paged at 100 anime per page),
+It downloads the full `animeConnection` dataset (paged at 100 anime per page),
 writes one minified JSON file per anime to `data/<id>.json`, and publishes
 `data/manifest.json` plus every per-anime file to GitHub Pages at
 `toshy.github.io/animethemes-moe-tracker`.
@@ -30,7 +30,7 @@ loss in the switch.
 
 1. Runs `task animethemes:incremental`, which:
    - hits `healthcheck` (early-exits if the GraphQL endpoint is down)
-   - downloads the first N pages of `animePagination(sort: UPDATED_AT_DESC)`
+   - downloads the first N pages of `animeConnection(sort: UPDATED_AT_DESC)`
      (default `ANIMETHEMES_INCREMENTAL_PAGES=1` → most recently updated 100 anime)
    - merges the result into the existing `data/manifest.json`
 2. Commits `data/*.json` if anything changed.
@@ -45,11 +45,12 @@ loss in the switch.
 performance/artist added to a song) do not bump the parent anime's
 `updatedAt`, so the incremental path never re-fetches those anime:
 
-1. **`probe` job** — runs `task animethemes:probe`, outputs
-   `{lastPage, total, pages: [1..N]}` for the matrix.
+1. **`probe` job** — runs `task animethemes:probe`, which walks all pages with
+   an id-only query (the API only has cursor pagination) and outputs
+   `{lastPage, total, pages: [{page, after}, ...]}` for the matrix.
 2. **`download` job (matrix)** — one job per page (~51 jobs), each runs
-   `task animethemes:download:page PAGE=<n>` with `ANIMETHEMES_SORT=CREATED_AT`
-   (stable page contents across reruns), and uploads `.cache/pages/<n>.json`
+   `task animethemes:download:page PAGE=<n> AFTER=<cursor>` with
+   `ANIMETHEMES_SORT=CREATED_AT` (must match the sort the cursors came from), and uploads `.cache/pages/<n>.json`
    as artifact `page-<n>`.
 3. **`merge` job** — downloads all `page-*` artifacts, assembles them under
    `.cache/pages/`, runs `task animethemes:manifest`, commits, releases,
@@ -84,13 +85,14 @@ surfaces.
 | Task | Purpose |
 |---|---|
 | `animethemes:healthcheck` | minimal `{ __typename }` query, exits non-zero on failure |
-| `animethemes:probe` | prints `{lastPage, total, pages: [...]}` (used by the matrix) |
-| `animethemes:download:page PAGE=N` | fetches a single page with retries, writes `.cache/pages/N.json` |
-| `animethemes:download` | probes, then fetches all `1..lastPage` pages in parallel (`xargs -P $ANIMETHEMES_DOWNLOAD_WORKERS`) into `.cache/pages/`; local full fetch (CI uses the matrix instead) |
-| `animethemes:manifest` | flattens `.cache/pages/*.json`, writes `data/<id>.json` and merges `data/manifest.json` |
+| `animethemes:sweep` | id-only walk over all pages; writes page cursors and upstream ids to `.cache/sweep.json`, or fails without writing it if any page fails |
+| `animethemes:probe` | runs the sweep and prints `{lastPage, total, pages: [{page, after}, ...]}` (used by the matrix) |
+| `animethemes:download:page PAGE=N [AFTER=cursor]` | fetches the single page after `AFTER` (empty = first page) with retries, writes `.cache/pages/N.json` |
+| `animethemes:download [PAGES=N]` | follows the cursor through all pages (or the first `N`) sequentially into `.cache/pages/`; CI's full refresh uses the matrix instead |
+| `animethemes:manifest` | flattens `.cache/pages/*.json`, converts each anime with `ANIME_NORMALIZE`, writes `data/<id>.json` and merges `data/manifest.json` |
 | `animethemes:incremental` | healthcheck → first `ANIMETHEMES_INCREMENTAL_PAGES` pages (`UPDATED_AT_DESC`) → manifest merge |
-| `animethemes:fetch` | healthcheck → all pages (`animethemes:download`, parallel) → manifest |
-| `animethemes:reconcile` | id-only sweep of all pages (parallel, same worker count), diffs upstream ids against the manifest, writes `.cache/reconcile.json`; exits 0 when orphans exist |
+| `animethemes:fetch` | healthcheck → all pages (`animethemes:download`) → manifest |
+| `animethemes:reconcile` | runs the sweep, diffs upstream ids against the manifest, writes `.cache/reconcile.json`; exits 0 when orphans exist |
 | `animethemes:prune` | deletes orphaned `data/<id>.json` + manifest entries; needs `PRUNE=1` and a fresh reconcile report |
 | `animethemes:clean` | wipes `.cache/pages` and `data/` |
 
@@ -98,28 +100,36 @@ Environment / variables:
 
 - `GITHUB_PAGES_URL` (`toshy.github.io/animethemes-moe-tracker`) — base used for manifest `url` field.
 - `ANIMETHEMES_ENDPOINT` (`https://graphql.animethemes.moe/`) — GraphQL endpoint.
-- `ANIMETHEMES_PAGE_SIZE` (`100`) — page size for `animePagination`.
-- `ANIMETHEMES_DOWNLOAD_WORKERS` (`4`) — parallel page fetches in
-  `animethemes:download` and `animethemes:reconcile` (capped at `lastPage`).
+- `ANIMETHEMES_PAGE_SIZE` (`100`) — page size for `animeConnection`; `100` is also the upstream maximum.
+- `ANIMETHEMES_REQUEST_DELAY_SECONDS` (`1`) — pause between requests in
+  `animethemes:download` and `animethemes:sweep`. Upstream answers bursts with
+  HTTP 429 and advertises `x-ratelimit-limit: 90`.
 - `ANIMETHEMES_HEALTHCHECK_TIMEOUT_SECONDS` (`10`).
 - `ANIMETHEMES_INCREMENTAL_PAGES` (`1`) — number of `UPDATED_AT_DESC` pages for the cron job.
-- `ANIMETHEMES_SORT` (`CREATED_AT`) — per-page sort. Use `UPDATED_AT_DESC` for "what changed recently?" runs; use `CREATED_AT` for CI matrix so page contents are stable across reruns.
-- `PAGE` — required Task var for `animethemes:download:page`.
-- `ANIME_QUERY` (Task var) — the single `GetAnime` query shared by
-  `animethemes:download:page` and `animethemes:download`. Edit the payload
-  shape here only; field order is the key order of `data/<id>.json`.
+- `ANIMETHEMES_SORT` (`CREATED_AT`) — per-page sort. Use `UPDATED_AT_DESC` for "what changed recently?" runs; use `CREATED_AT` for the CI matrix. A cursor is only valid for the sort that produced it.
+- `PAGE` / `AFTER` — Task vars for `animethemes:download:page`: output file number (required) and the preceding page's `endCursor`.
+- `PAGES` (unset) — Task var for `animethemes:download`; maximum number of pages.
+- `ANIME_QUERY` (Task var) — the single `GetAnime` query, with upstream fields
+  aliased to the published names.
+- `ANIME_NORMALIZE` (Task var) — jq filter that converts an upstream node to
+  the published `data/<id>.json`; its field order is the key order of the
+  files. Edit the payload shape in these two vars only, and together.
 - `PRUNE` (unset) — Task var for `animethemes:prune`; must be `1`/`true` to delete anything, otherwise it dry-runs.
 - `ANIMETHEMES_PRUNE_MAX_PERCENT` (`1`) — prune aborts if orphans exceed this share of the manifest.
 - `ANIMETHEMES_PRUNE_MAX_REPORT_AGE` (`3600`) — prune refuses a `.cache/reconcile.json` older than this many seconds.
 
-Parallelism is limited to the two whole-dataset sweeps, `animethemes:download`
-and `animethemes:reconcile`: each writes a self-contained bash worker script
-to a temp dir and fans out with `xargs -P`, so the concurrent part runs in
-real bash, not Task's shell. Everything else is sequential, and CI fans out
-via the `full-refresh.yml` matrix (one `animethemes:download:page` per job).
+Everything in the Taskfile is sequential: each page's cursor comes from the
+page before it, and upstream rate-limits bursts. Only CI fans out, via the
+`full-refresh.yml` matrix (one `animethemes:download:page` per job), using
+cursors collected up front by `animethemes:probe`.
 
 ## Data semantics and idempotency
 
+- The shape of `data/<id>.json` is this repo's own contract, not a mirror of
+  the upstream schema. When upstream renames or restructures fields, absorb it
+  in `ANIME_QUERY` / `ANIME_NORMALIZE` and keep the published shape. Upstream
+  dropped `createdAt` / `updatedAt` from `Anime` in December 2026, so those
+  two could not be kept.
 - Per-anime files are written byte-deterministically via `jq -c` (one JSON
   object per file, no trailing newline differences run-to-run for unchanged
   upstream data).
@@ -133,13 +143,16 @@ via the `full-refresh.yml` matrix (one `animethemes:download:page` per job).
 - `data/manifest.json` is always sorted by `id` for deterministic diffs.
 - `malID` is derived as `resources.nodes[] | select(.site == "MAL") | .externalId`;
   `null` when MAL is missing.
-- Nested lists whose upstream order isn't guaranteed are sorted in the query
-  (`song.performances(sort: [RELEVANCE, ID])`), so unchanged upstream data
-  stays byte-identical. Add an explicit `sort` when adding such a list.
+- Nested lists whose upstream order isn't guaranteed are sorted in
+  `ANIME_NORMALIZE` (`resources` by id, `performances` by relevance then id),
+  because upstream has no `sort` argument on them. This keeps unchanged
+  upstream data byte-identical. Add a `sort_by` when adding such a list.
+- `performances` only holds upstream `staff` with role `Performance` or
+  `Featuring` (what the old upstream `performances` field contained); other
+  roles (composers, lyricists, …) are left out.
 - A page whose response contains GraphQL `errors` is never written: an error
   nulls the failing object up to its nearest nullable parent (one bad nested
-  field can wipe a whole `song`). Requesting `Performance.id` did exactly
-  that (upstream "Internal server error"), which is why it isn't selected.
+  field can wipe a whole `song`).
 
 Do not break this behavior. Re-running with unchanged upstream data must
 produce no meaningful diff besides intentional timestamp updates.
@@ -153,7 +166,7 @@ task animethemes:probe                            # how many pages today?
 task animethemes:incremental                      # mirror what cron does
 ANIMETHEMES_INCREMENTAL_PAGES=5 task animethemes:incremental
 task animethemes:download:page PAGE=1             # one page
-task animethemes:fetch                            # full local rebuild (~3 min)
+task animethemes:fetch                            # full local rebuild (~1.5 min)
 task animethemes:reconcile                        # what drifted from upstream?
 task animethemes:prune                            # dry-run the orphan deletion
 task animethemes:prune PRUNE=1                    # actually delete orphans
@@ -173,10 +186,9 @@ Notes:
 - **No Python or other runtimes**: all data processing lives in Bash + jq inside
   the Taskfile. If a transformation feels too gnarly for jq, write it as a jq
   function before reaching for another language.
-- **Parallelism only via `xargs -P` workers** — and only for whole-dataset
-  sweeps (`animethemes:download`, `animethemes:reconcile`). Put the per-page
-  logic in a bash worker script, not in Task's own shell; CI fan-out stays
-  the workflow matrix's job. Task's mvdan/sh shell behaves slightly
+- **No parallel requests in the Taskfile** — pages are chained by cursor and
+  upstream rate-limits bursts; CI fan-out stays the workflow matrix's job.
+- **Mind Task's shell**: mvdan/sh behaves slightly
   differently from `bash` and trips on common patterns like
   `if jq -e …; then`, large `echo "$var" | jq`, `read -d`.
 - **Retries** in `animethemes:download:page` use exponential backoff (1–4

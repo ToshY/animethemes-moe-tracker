@@ -24,7 +24,8 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    # Walks every page once (~51 throttled requests) to collect the cursors.
+    timeout-minutes: 10
     outputs:
       pages: ${{ steps.probe.outputs.pages }}
       total: ${{ steps.probe.outputs.total }}
@@ -54,6 +55,7 @@ jobs:
           echo "last_page=$(echo "$probe_json" | jq -r '.lastPage')" >> "$GITHUB_OUTPUT"
 
   download:
+    name: download (page ${{ matrix.page }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs:
@@ -63,9 +65,10 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        page: ${{ fromJSON(needs.probe.outputs.pages) }}
+        # [{page, after}, ...]: page number plus the cursor it starts after.
+        include: ${{ fromJSON(needs.probe.outputs.pages) }}
     env:
-      # CREATED_AT keeps each page's contents stable across matrix jobs and reruns.
+      # Must match the sort animethemes:sweep collected the cursors with.
       ANIMETHEMES_SORT: CREATED_AT
     steps:
       - name: Checkout
@@ -82,7 +85,10 @@ jobs:
 
       - name: Fetch page
         shell: bash
-        run: task animethemes:download:page PAGE=${{ matrix.page }}
+        env:
+          PAGE: ${{ matrix.page }}
+          AFTER: ${{ matrix.after }}
+        run: task animethemes:download:page PAGE="$PAGE" AFTER="$AFTER"
 
       - name: Upload page artifact
         uses: actions/upload-artifact@v7
